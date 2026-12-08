@@ -91,11 +91,19 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_DRAW: u32 = 0x2;
+const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
+const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+const SYNC_SPLIT: u32 = 0x8000_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -462,6 +470,21 @@ impl Global {
         self.sync.iter().all(|&s| s & !SYNC_IMAGE == 0) && self.access.iter().all(|&a| access(a))
     }
 
+    /// Whether this global barrier completely covers `other` within the same
+    /// `ID3D12GraphicsCommandList7::Barrier` call, making `other` redundant.
+    fn subsumes(&self, other: Global) -> bool {
+        if *self == other {
+            return true;
+        }
+        if (self.sync[0] | self.sync[1] | other.sync[0] | other.sync[1]) & SYNC_SPLIT != 0 {
+            return false;
+        }
+        sync_covers(self.sync[0], other.sync[0])
+            && sync_covers(self.sync[1], other.sync[1])
+            && access_covers(self.access[0], other.access[0])
+            && access_covers(self.access[1], other.access[1])
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn text(&self) -> String {
         format!(
@@ -746,6 +769,51 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Removes duplicate or strictly subsumed global barriers within the same
+    /// `Barrier` call. All entries in one `Barrier` call execute together, so
+    /// dropping any entry covered by another in `self.kept` is semantics-preserving.
+    fn dedup_globals(&mut self) {
+        if self.kept.len() <= 1 {
+            return;
+        }
+        let mut out_len = 0usize;
+        for i in 0..self.kept.len() {
+            let g = self.kept[i];
+            if self.kept[..out_len].iter().any(|existing| existing.subsumes(g)) {
+                continue;
+            }
+            let mut write = 0usize;
+            for j in 0..out_len {
+                let existing = self.kept[j];
+                if !g.subsumes(existing) {
+                    self.kept[write] = existing;
+                    write += 1;
+                }
+            }
+            self.kept[write] = g;
+            out_len = write + 1;
+        }
+        self.kept.truncate(out_len);
+    }
+
+    /// Sanitizes global and texture barriers for `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+    /// command lists, stripping graphics-only sync/access bits and mapping
+    /// direct-queue layouts to compute-legal equivalents.
+    fn sanitize_compute(&mut self) {
+        for g in &mut self.kept {
+            g.sync = [compute_sync(g.sync[0]), compute_sync(g.sync[1])];
+            g.access = [compute_access(g.access[0]), compute_access(g.access[1])];
+            if !g.global_takes() {
+                g.access = [ACCESS_COMMON, ACCESS_COMMON];
+            }
+        }
+        for t in &mut self.textures {
+            t.sync = [compute_sync(t.sync[0]), compute_sync(t.sync[1])];
+            t.access = [compute_access(t.access[0]), compute_access(t.access[1])];
+            t.layout = [compute_layout(t.layout[0]), compute_layout(t.layout[1])];
+        }
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1019,6 +1087,99 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// Expands D3D12 composite sync bits into their constituent stage bits so
+/// subsumption recognizes e.g. `SYNC_ALL_SHADING` covering `SYNC_COMPUTE_SHADING`.
+#[inline]
+fn sync_expand(s: u32) -> u32 {
+    let mut out = s;
+    if s & SYNC_DRAW != 0 {
+        out |= SYNC_INDEX_INPUT
+            | SYNC_VERTEX_SHADING
+            | SYNC_PIXEL_SHADING
+            | SYNC_DEPTH_STENCIL
+            | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        out |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    if s & SYNC_NON_PIXEL_SHADING != 0 {
+        out |= SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    out
+}
+
+#[inline]
+fn sync_covers(sup: u32, sub: u32) -> bool {
+    sup == SYNC_ALL || (sub != SYNC_ALL && (sync_expand(sup) & sync_expand(sub)) == sync_expand(sub))
+}
+
+#[inline]
+fn access_covers(sup: u32, sub: u32) -> bool {
+    if sup == ACCESS_COMMON || sub == ACCESS_NO_ACCESS {
+        return true;
+    }
+    if sub == ACCESS_COMMON || sup == ACCESS_NO_ACCESS {
+        return false;
+    }
+    (sup & sub) == sub
+}
+
+/// Sync bits valid on `D3D12_COMMAND_LIST_TYPE_COMPUTE` command lists.
+const COMPUTE_SYNC_MASK: u32 = SYNC_ALL
+    | SYNC_COMPUTE_SHADING
+    | SYNC_RAYTRACING
+    | SYNC_COPY
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_ALL_SHADING
+    | SYNC_NON_PIXEL_SHADING
+    | 0x4000 // EMIT_RTAS_POSTBUILD_INFO
+    | 0x8000 // CLEAR_UAV
+    | 0x80_0000 // BUILD_RTAS
+    | 0x100_0000 // COPY_RTAS
+    | SYNC_SPLIT;
+
+/// Access bits valid on `D3D12_COMMAND_LIST_TYPE_COMPUTE` command lists.
+const COMPUTE_ACCESS_MASK: u32 = 0x2 // CONSTANT_BUFFER
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | 0x4000 // RTAS_READ
+    | 0x8000; // RTAS_WRITE
+
+#[inline]
+fn compute_sync(s: u32) -> u32 {
+    if s == SYNC_NONE || s == SYNC_ALL {
+        return s;
+    }
+    let filtered = s & COMPUTE_SYNC_MASK;
+    if filtered == 0 || filtered == SYNC_SPLIT {
+        SYNC_ALL
+    } else if filtered & SYNC_ALL != 0 {
+        SYNC_ALL
+    } else {
+        filtered
+    }
+}
+
+#[inline]
+fn compute_access(a: u32) -> u32 {
+    if a == ACCESS_COMMON || a == ACCESS_NO_ACCESS {
+        return a;
+    }
+    let filtered = a & COMPUTE_ACCESS_MASK;
+    if filtered == 0 { ACCESS_COMMON } else { filtered }
+}
+
+#[inline]
+fn compute_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_DIRECT_GENERIC_READ => LAYOUT_GENERIC_READ,
+        _ => layout,
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1035,6 +1196,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if list.is_compute() {
+            read.sanitize_compute();
+        }
+        read.dedup_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1657,5 +1822,82 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn dedup_globals_collapses_duplicates_and_subsumed_entries() {
+        let uav_cs = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        };
+        let uav_all_shading = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        };
+        let copy_to_srv = Global {
+            sync: [SYNC_COPY, SYNC_PIXEL_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+
+        // Exact duplicates + composite sync subsumption (`SYNC_ALL_SHADING` covers `SYNC_COMPUTE_SHADING`).
+        let mut r = Read {
+            kept: vec![uav_cs, uav_cs, copy_to_srv, uav_all_shading, uav_cs],
+            ..Default::default()
+        };
+        r.dedup_globals();
+        assert_eq!(r.kept, vec![copy_to_srv, uav_all_shading]);
+
+        // `FULL` subsumes every non-split global barrier regardless of order.
+        let mut r = Read {
+            kept: vec![uav_cs, copy_to_srv, FULL, uav_all_shading],
+            ..Default::default()
+        };
+        r.dedup_globals();
+        assert_eq!(r.kept, vec![FULL]);
+    }
+
+    #[test]
+    fn dedup_globals_preserves_disjoint_and_split_barriers() {
+        let cs_to_copy = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        let copy_to_cs = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+        let split_a = Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_SPLIT, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+
+        let mut r = Read {
+            kept: vec![cs_to_copy, copy_to_cs, split_a, split_a],
+            ..Default::default()
+        };
+        r.dedup_globals();
+        assert_eq!(r.kept, vec![cs_to_copy, copy_to_cs, split_a]);
+
+        // Even `FULL` must not drop a `SYNC_SPLIT` barrier.
+        let mut r = Read {
+            kept: vec![FULL, split_a],
+            ..Default::default()
+        };
+        r.dedup_globals();
+        assert_eq!(r.kept, vec![FULL, split_a]);
+    }
+
+    #[test]
+    fn sanitize_compute_strips_graphics_bits_and_maps_direct_layouts() {
+        assert_eq!(compute_sync(SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING), SYNC_COMPUTE_SHADING);
+        assert_eq!(compute_sync(SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL), SYNC_ALL);
+        assert_eq!(compute_sync(SYNC_NONE), SYNC_NONE);
+
+        assert_eq!(compute_access(ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_WRITE), ACCESS_SHADER_RESOURCE);
+        assert_eq!(compute_access(ACCESS_DEPTH_STENCIL_WRITE), ACCESS_COMMON);
+        assert_eq!(compute_access(ACCESS_NO_ACCESS), ACCESS_NO_ACCESS);
+
+        assert_eq!(compute_layout(LAYOUT_DIRECT_GENERIC_READ), LAYOUT_GENERIC_READ);
+        assert_eq!(compute_layout(LAYOUT_UNORDERED_ACCESS), LAYOUT_UNORDERED_ACCESS);
     }
 }

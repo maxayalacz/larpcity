@@ -16001,9 +16001,12 @@ mod int_image_load_tests {
         // lane is masked to the console's wave: one `and` more than the same
         // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
         // all get 32, and glass that dithers by lane number shows bands.
+        // For the low half alone, `v_mbcnt_lo` also masks the shift count by 31,
+        // so `(lane & 31) & 31` folds to a single `and` on wave32 (same count as
+        // wave64, while still masking `below` before the `>= 32` check).
         let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
-        assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
+        assert_eq!(wave32, wave64, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
         // It takes the same lane, so in a wave32 program it is masked too (one
         // `and` more): no lane of the console's wave is past 31, and it adds
@@ -16011,10 +16014,10 @@ mod int_image_load_tests {
         let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
         assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
         // The pair, low half then high half added to it, is how a 64-lane wave's
-        // lane number is taken. Both instructions use the one masked lane: one
-        // `and` more for the two of them.
+        // lane number is taken. Both instructions share the masked lane, and lo's
+        // shift mask folds into it, leaving the same `and` count as wave64.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+        assert_eq!(wave32, wave64, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
     }
 
     #[test]
