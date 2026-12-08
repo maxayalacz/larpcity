@@ -461,7 +461,7 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
@@ -682,19 +682,133 @@ impl Module {
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
                         _,
                         Some(0),
-                    ) => Some(a),
-                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => Some(b),
-                    (Bin::Mul | Bin::UDiv, _, Some(1)) => Some(a),
-                    (Bin::Mul, Some(1), _) => Some(b),
-                    (Bin::Mul | Bin::And, _, Some(0)) => Some(b),
-                    (Bin::Mul | Bin::And, Some(0), _) => Some(a),
-                    (Bin::And, _, Some(m)) if m == all => Some(a),
-                    (Bin::And, Some(m), _) if m == all => Some(b),
-                    (Bin::Or, _, Some(m)) if m == all => Some(b),
-                    (Bin::Or, Some(m), _) if m == all => Some(a),
-                    (Bin::And | Bin::Or, _, _) if a == b => Some(a),
-                    _ => None,
+                    ) => return Some(a),
+                    (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => return Some(b),
+                    (Bin::Mul | Bin::UDiv, _, Some(1)) => return Some(a),
+                    (Bin::Mul, Some(1), _) => return Some(b),
+                    (Bin::Mul | Bin::And, _, Some(0)) => return Some(b),
+                    (Bin::Mul | Bin::And, Some(0), _) => return Some(a),
+                    (Bin::And, _, Some(m)) if m == all => return Some(a),
+                    (Bin::And, Some(m), _) if m == all => return Some(b),
+                    (Bin::Or, _, Some(m)) if m == all => return Some(b),
+                    (Bin::Or, Some(m), _) if m == all => return Some(a),
+                    (Bin::And | Bin::Or, _, _) if a == b => return Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => return Some(self.k(ty, bits, 0)),
+                    _ => {}
                 }
+                // Reassociate constant chains: `(x op k1) op k2 -> x op (k1 op' k2)`.
+                // All integer arithmetic here is exact two's-complement wrapping.
+                let (non_const, k2, rhs_const) = match (ka, kb) {
+                    (None, Some(k2)) => (a, k2, true),
+                    (Some(k2), None) if matches!(op, Bin::Add | Bin::And | Bin::Or | Bin::Xor) => {
+                        (b, k2, false)
+                    }
+                    _ => return None,
+                };
+                let V::Inst(inner_idx) = non_const else {
+                    return None;
+                };
+                let Op::Bin(inner_op, ia, ib) = self.insts[inner_idx as usize].op else {
+                    return None;
+                };
+                let (ika, ikb) = (self.int_k(ia).map(|k| k.1), self.int_k(ib).map(|k| k.1));
+                let (x, k1) = match (ika, ikb) {
+                    (None, Some(k1)) => (ia, k1),
+                    (Some(k1), None)
+                        if matches!(inner_op, Bin::Add | Bin::And | Bin::Or | Bin::Xor) =>
+                    {
+                        (ib, k1)
+                    }
+                    _ => return None,
+                };
+                match (op, inner_op) {
+                    (Bin::Add, Bin::Add) => {
+                        let k = k1.wrapping_add(k2) & all;
+                        if k == 0 {
+                            return Some(x);
+                        }
+                        let kv = self.k(ty, bits, k);
+                        self.insts[i as usize].op = Op::Bin(Bin::Add, x, kv);
+                        *changed = true;
+                    }
+                    (Bin::Add, Bin::Sub) => {
+                        let k = k2.wrapping_sub(k1) & all;
+                        if k == 0 {
+                            return Some(x);
+                        }
+                        let kv = self.k(ty, bits, k);
+                        self.insts[i as usize].op = Op::Bin(Bin::Add, x, kv);
+                        *changed = true;
+                    }
+                    (Bin::Sub, Bin::Add) if rhs_const => {
+                        let k = k1.wrapping_sub(k2) & all;
+                        if k == 0 {
+                            return Some(x);
+                        }
+                        let kv = self.k(ty, bits, k);
+                        self.insts[i as usize].op = Op::Bin(Bin::Add, x, kv);
+                        *changed = true;
+                    }
+                    (Bin::Sub, Bin::Sub) if rhs_const => {
+                        let k = k1.wrapping_add(k2) & all;
+                        if k == 0 {
+                            return Some(x);
+                        }
+                        let kv = self.k(ty, bits, k);
+                        self.insts[i as usize].op = Op::Bin(Bin::Sub, x, kv);
+                        *changed = true;
+                    }
+                    (Bin::And, Bin::And) => {
+                        let k = k1 & k2;
+                        if k == 0 {
+                            return Some(self.k(ty, bits, 0));
+                        }
+                        if k == k1 {
+                            return Some(non_const);
+                        }
+                        let kv = self.k(ty, bits, k);
+                        self.insts[i as usize].op = Op::Bin(Bin::And, x, kv);
+                        *changed = true;
+                    }
+                    (Bin::Or, Bin::Or) => {
+                        let k = (k1 | k2) & all;
+                        if k == all {
+                            return Some(self.k(ty, bits, all));
+                        }
+                        if k == k1 {
+                            return Some(non_const);
+                        }
+                        let kv = self.k(ty, bits, k);
+                        self.insts[i as usize].op = Op::Bin(Bin::Or, x, kv);
+                        *changed = true;
+                    }
+                    (Bin::Xor, Bin::Xor) => {
+                        let k = (k1 ^ k2) & all;
+                        if k == 0 {
+                            return Some(x);
+                        }
+                        let kv = self.k(ty, bits, k);
+                        self.insts[i as usize].op = Op::Bin(Bin::Xor, x, kv);
+                        *changed = true;
+                    }
+                    // Absorption: `(x & k1) | k2 == k2` when every bit of `k1` is set in `k2`.
+                    (Bin::Or, Bin::And) if (k1 & !k2) == 0 => return Some(self.k(ty, bits, k2)),
+                    // Absorption: `(x | k1) & k2 == k2` when every bit of `k2` is set in `k1`.
+                    (Bin::And, Bin::Or) if (k1 & k2) == k2 => return Some(self.k(ty, bits, k2)),
+                    (Bin::Shl, Bin::Shl) | (Bin::LShr, Bin::LShr)
+                        if rhs_const && k1 < u64::from(bits) && k2 < u64::from(bits) =>
+                    {
+                        let sum = k1 + k2;
+                        if sum >= u64::from(bits) {
+                            return Some(self.k(ty, bits, 0));
+                        }
+                        let kv = self.k(ty, bits, sum);
+                        self.insts[i as usize].op = Op::Bin(op, x, kv);
+                        *changed = true;
+                    }
+                    _ => {}
+                }
+                None
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
@@ -743,24 +857,82 @@ impl Module {
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
                 }
-                // A bit widened and tested again is the bit.
-                if p == pred::NE
-                    && self.int_k(b).is_some_and(|k| k.1 == 0)
-                    && let V::Inst(z) = a
-                    && let Op::Cast(Cast::ZExt, x) = self.insts[z as usize].op
-                    && self.type_of(x) == ty
-                {
-                    return Some(x);
+                // Canonicalize `(val, const)` for symmetric EQ/NE checks.
+                let (lhs, bits, rhs_k) = match (self.int_k(a), self.int_k(b)) {
+                    (None, Some((bits, k))) => (a, bits, k),
+                    (Some((bits, k)), None) if matches!(p, pred::EQ | pred::NE) => (b, bits, k),
+                    _ => return None,
+                };
+                if let V::Inst(z) = lhs {
+                    match self.insts[z as usize].op {
+                        // A bit widened and tested again is the bit.
+                        Op::Cast(Cast::ZExt, x)
+                            if self.type_of(x) == ty
+                                && ((p == pred::NE && rhs_k == 0)
+                                    || (p == pred::EQ && rhs_k == 1)) =>
+                        {
+                            return Some(x);
+                        }
+                        Op::Cast(Cast::SExt, x)
+                            if self.type_of(x) == ty
+                                && ((p == pred::NE && rhs_k == 0)
+                                    || (p == pred::EQ && rhs_k == mask(bits))) =>
+                        {
+                            return Some(x);
+                        }
+                        // `select(c, k_nonzero, 0) != 0 -> c` and `select(c, 0, k_nonzero) == 0 -> c`.
+                        Op::Select(c, st, sf) => {
+                            let (kt, kf) =
+                                (self.int_k(st).map(|k| k.1), self.int_k(sf).map(|k| k.1));
+                            if rhs_k == 0 {
+                                if p == pred::NE && kt.is_some_and(|k| k != 0) && kf == Some(0) {
+                                    return Some(c);
+                                }
+                                if p == pred::EQ && kt == Some(0) && kf.is_some_and(|k| k != 0) {
+                                    return Some(c);
+                                }
+                            }
+                        }
+                        // `(x ^ 1) == 0 -> x` and `(x ^ 1) != 1 -> x` on i1.
+                        Op::Bin(Bin::Xor, xa, xb) if bits == 1 => {
+                            let inner_x = match (self.int_k(xa), self.int_k(xb)) {
+                                (None, Some((1, 1))) => Some(xa),
+                                (Some((1, 1)), None) => Some(xb),
+                                _ => None,
+                            };
+                            if let Some(x) = inner_x
+                                && ((p == pred::EQ && rhs_k == 0) || (p == pred::NE && rhs_k == 1))
+                            {
+                                return Some(x);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 None
             }
-            Op::Select(c, mut t, mut f) => {
+            Op::Select(mut c, mut t, mut f) => {
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }
+                let mut inner = false;
+                // Canonicalize inverted condition: `select(c ^ true, t, f) -> select(c, f, t)`.
+                // This drops the xor and enables chained-select collapsing below.
+                while let V::Inst(cx) = c
+                    && let Op::Bin(Bin::Xor, xa, xb) = self.insts[cx as usize].op
+                {
+                    let flipped = match (self.int_k(xa), self.int_k(xb)) {
+                        (None, Some((1, 1))) => Some(xa),
+                        (Some((1, 1)), None) => Some(xb),
+                        _ => None,
+                    };
+                    let Some(c_inner) = flipped else { break };
+                    c = c_inner;
+                    std::mem::swap(&mut t, &mut f);
+                    inner = true;
+                }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
-                let mut inner = false;
                 while let V::Inst(x) = t
                     && let Op::Select(c2, t2, _) = self.insts[x as usize].op
                     && c2 == c
@@ -776,11 +948,29 @@ impl Module {
                 if t == f {
                     return Some(t);
                 }
-                if self.int_bits(ty) == Some(1)
-                    && self.int_k(t).is_some_and(|k| k.1 == 1)
-                    && self.int_k(f).is_some_and(|k| k.1 == 0)
-                {
-                    return Some(c);
+                if self.int_bits(ty) == Some(1) {
+                    let kt = self.int_k(t).map(|k| k.1);
+                    let kf = self.int_k(f).map(|k| k.1);
+                    match (kt, kf) {
+                        (Some(1), Some(0)) => return Some(c),
+                        (Some(0), Some(1)) => {
+                            let one = self.bool(true);
+                            self.insts[i as usize].op = Op::Bin(Bin::Xor, c, one);
+                            *changed = true;
+                            return None;
+                        }
+                        (Some(1), _) => {
+                            self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
+                            *changed = true;
+                            return None;
+                        }
+                        (_, Some(0)) => {
+                            self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
+                            *changed = true;
+                            return None;
+                        }
+                        _ => {}
+                    }
                 }
                 if inner {
                     self.insts[i as usize].op = Op::Select(c, t, f);
@@ -836,6 +1026,13 @@ impl Module {
                             && self.type_of(z) == ty
                         {
                             return Some(z);
+                        }
+                        // Collapse chained casts of the same kind: ZExt(ZExt(z)) -> ZExt(z), etc.
+                        if let Some((op2, z)) = through
+                            && op2 == op
+                        {
+                            self.insts[i as usize].op = Op::Cast(op, z);
+                            *changed = true;
                         }
                         None
                     }
@@ -1870,5 +2067,82 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+
+    #[test]
+    fn algebraic_select_cmp_and_cast_simplifications_are_exact() {
+        let mut m = Module::default();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i16t = m.int(16);
+        let i32t = m.int(32);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let f_in_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(f_in_ty);
+        let f_in = m.function("dx.op.threadId.i32", f_in_ty, Some(Attr::ReadNone), false);
+        let f_sink_ty = m.func_ty(void, vec![i32t]);
+        m.ptr(f_sink_ty);
+        let f_sink = m.function("dx.op.sink", f_sink_ty, Some(Attr::NoUnwind), false);
+        let b = m.new_block();
+        let c0 = m.int_const(i32t, 0);
+        let c1 = m.int_const(i32t, 1);
+        let c4 = m.int_const(i32t, 4);
+        let c8 = m.int_const(i32t, 8);
+        let x = m.call(b, f_in, vec![c0, c0]);
+        let y = m.call(b, f_in, vec![c0, c1]);
+
+        // 1) Self-cancellation: (x - x) + (y ^ y) == 0.
+        let sub_self = m.bin(b, Bin::Sub, x, x);
+        let xor_self = m.bin(b, Bin::Xor, y, y);
+        let zero_sum = m.bin(b, Bin::Add, sub_self, xor_self);
+
+        // 2) Constant reassociation: ((x + 4) - 4) -> x, and ((x << 4) << 8) -> x << 12.
+        let xp4 = m.bin(b, Bin::Add, x, c4);
+        let xp4m4 = m.bin(b, Bin::Sub, xp4, c4);
+        let sh1 = m.bin(b, Bin::Shl, xp4m4, c4);
+        let sh2 = m.bin(b, Bin::Shl, sh1, c8);
+
+        // 3) Double boolean negation + inverted select canonicalization + inner select collapse.
+        let cond = m.cmp(b, pred::IULT, x, y);
+        let t_const = m.bool(true);
+        let not_c = m.bin(b, Bin::Xor, cond, t_const);
+        let not_not_c = m.bin(b, Bin::Xor, not_c, t_const);
+        let inner_sel = m.select(b, not_not_c, x, y);
+        // select(!cond, y, inner_sel) -> select(cond, inner_sel, y) -> select(cond, x, y).
+        let outer_sel = m.select(b, not_c, y, inner_sel);
+
+        // 4) select(cond, 1, 0) != 0 -> cond; sext(cond) != 0 -> cond.
+        let sel_bool = m.select(b, cond, c1, c0);
+        let cmp_sel = m.cmp(b, pred::NE, sel_bool, c0);
+        let sx = m.cast(b, Cast::SExt, cmp_sel, i32t);
+        let cmp_sx = m.cmp(b, pred::NE, sx, c0);
+        let final_val = m.select(b, cmp_sx, outer_sel, sh2);
+
+        // 5) Chained ZExt: zext(zext(trunc(x -> i8) -> i16) -> i32) collapses to single ZExt.
+        let tr8 = m.cast(b, Cast::Trunc, x, i8t);
+        let zx16 = m.cast(b, Cast::ZExt, tr8, i16t);
+        let zx32 = m.cast(b, Cast::ZExt, zx16, i32t);
+
+        let out = m.bin(b, Bin::Add, zero_sum, final_val);
+        let out2 = m.bin(b, Bin::Add, out, zx32);
+        m.call(b, f_sink, vec![out2]);
+        m.terminate(b, Term::Ret);
+
+        let before_insts = m.blocks[b].body.len();
+        m.optimise(ALL);
+        let after_insts = m.blocks[b].body.len();
+        assert!(
+            after_insts < before_insts / 2,
+            "expected >50% instruction reduction, got {before_insts} -> {after_insts}"
+        );
+        // No i16 ZExt or double-negation Xor or Sub should survive.
+        for &idx in &m.blocks[b].body {
+            assert!(!matches!(m.insts[idx as usize].op, Op::Bin(Bin::Sub | Bin::Xor, ..)));
+            assert!(m.insts[idx as usize].ty != i16t);
+            let _ = i1t;
+        }
     }
 }
