@@ -796,6 +796,24 @@ impl Read {
         self.kept.truncate(out_len);
     }
 
+    /// Sanitizes global and texture barriers for `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+    /// command lists, stripping graphics-only sync/access bits and mapping
+    /// direct-queue layouts to compute-legal equivalents.
+    fn sanitize_compute(&mut self) {
+        for g in &mut self.kept {
+            g.sync = [compute_sync(g.sync[0]), compute_sync(g.sync[1])];
+            g.access = [compute_access(g.access[0]), compute_access(g.access[1])];
+            if !g.global_takes() {
+                g.access = [ACCESS_COMMON, ACCESS_COMMON];
+            }
+        }
+        for t in &mut self.textures {
+            t.sync = [compute_sync(t.sync[0]), compute_sync(t.sync[1])];
+            t.access = [compute_access(t.access[0]), compute_access(t.access[1])];
+            t.layout = [compute_layout(t.layout[0]), compute_layout(t.layout[1])];
+        }
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1106,6 +1124,62 @@ fn access_covers(sup: u32, sub: u32) -> bool {
     (sup & sub) == sub
 }
 
+/// Sync bits valid on `D3D12_COMMAND_LIST_TYPE_COMPUTE` command lists.
+const COMPUTE_SYNC_MASK: u32 = SYNC_ALL
+    | SYNC_COMPUTE_SHADING
+    | SYNC_RAYTRACING
+    | SYNC_COPY
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_ALL_SHADING
+    | SYNC_NON_PIXEL_SHADING
+    | 0x4000 // EMIT_RTAS_POSTBUILD_INFO
+    | 0x8000 // CLEAR_UAV
+    | 0x80_0000 // BUILD_RTAS
+    | 0x100_0000 // COPY_RTAS
+    | SYNC_SPLIT;
+
+/// Access bits valid on `D3D12_COMMAND_LIST_TYPE_COMPUTE` command lists.
+const COMPUTE_ACCESS_MASK: u32 = 0x2 // CONSTANT_BUFFER
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | 0x4000 // RTAS_READ
+    | 0x8000; // RTAS_WRITE
+
+#[inline]
+fn compute_sync(s: u32) -> u32 {
+    if s == SYNC_NONE || s == SYNC_ALL {
+        return s;
+    }
+    let filtered = s & COMPUTE_SYNC_MASK;
+    if filtered == 0 || filtered == SYNC_SPLIT {
+        SYNC_ALL
+    } else if filtered & SYNC_ALL != 0 {
+        SYNC_ALL
+    } else {
+        filtered
+    }
+}
+
+#[inline]
+fn compute_access(a: u32) -> u32 {
+    if a == ACCESS_COMMON || a == ACCESS_NO_ACCESS {
+        return a;
+    }
+    let filtered = a & COMPUTE_ACCESS_MASK;
+    if filtered == 0 { ACCESS_COMMON } else { filtered }
+}
+
+#[inline]
+fn compute_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_DIRECT_GENERIC_READ => LAYOUT_GENERIC_READ,
+        _ => layout,
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1122,6 +1196,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if list.is_compute() {
+            read.sanitize_compute();
+        }
         read.dedup_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1808,5 +1885,19 @@ mod tests {
         };
         r.dedup_globals();
         assert_eq!(r.kept, vec![FULL, split_a]);
+    }
+
+    #[test]
+    fn sanitize_compute_strips_graphics_bits_and_maps_direct_layouts() {
+        assert_eq!(compute_sync(SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING), SYNC_COMPUTE_SHADING);
+        assert_eq!(compute_sync(SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL), SYNC_ALL);
+        assert_eq!(compute_sync(SYNC_NONE), SYNC_NONE);
+
+        assert_eq!(compute_access(ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_WRITE), ACCESS_SHADER_RESOURCE);
+        assert_eq!(compute_access(ACCESS_DEPTH_STENCIL_WRITE), ACCESS_COMMON);
+        assert_eq!(compute_access(ACCESS_NO_ACCESS), ACCESS_NO_ACCESS);
+
+        assert_eq!(compute_layout(LAYOUT_DIRECT_GENERIC_READ), LAYOUT_GENERIC_READ);
+        assert_eq!(compute_layout(LAYOUT_UNORDERED_ACCESS), LAYOUT_UNORDERED_ACCESS);
     }
 }
