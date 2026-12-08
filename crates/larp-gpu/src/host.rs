@@ -19421,6 +19421,7 @@ pub(crate) mod pix_test_support {
         let host_list = HostList {
             list,
             list7,
+            allocator_kind: crate::allocators::DIRECT,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
